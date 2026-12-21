@@ -1,4 +1,4 @@
-import { getRepository } from 'typeorm';
+import { getManager, getRepository } from 'typeorm';
 import SocialAccount from '../../../../../entity/SocialAccount';
 import { Middleware } from '@koa/router';
 import { generateToken, decodeToken, setTokenCookie } from '../../../../../lib/token';
@@ -53,6 +53,9 @@ if (!FACEBOOK_ID || !FACEBOOK_SECRET) {
 if (!GOOGLE_ID || !GOOGLE_SECRET) {
   throw new Error('GOOGLE ENVVAR is missing');
 }
+
+// how long the register response waits for the profile image sync
+const THUMBNAIL_SYNC_WAIT = 3000;
 
 type SocialRegisterToken = {
   profile: SocialProfile;
@@ -236,53 +239,60 @@ export const socialRegister: Middleware = async ctx => {
       return;
     }
 
-    const userProfileRepo = getRepository(UserProfile);
-    const velogConfigRepo = getRepository(VelogConfig);
-    const userMetaRepo = getRepository(UserMeta);
+    // create user and its related rows atomically, so that a failure in the middle
+    // does not leave a half-created user occupying the username
+    const { user, profile } = await getManager().transaction(async manager => {
+      const newUser = new User();
+      newUser.email = email;
+      newUser.is_certified = true;
+      newUser.username = username;
+      await manager.save(newUser);
 
-    // create user
-    const user = new User();
-    user.email = email;
-    user.is_certified = true;
-    user.username = username;
-    await userRepo.save(user);
+      // create social account
+      const socialAccount = new SocialAccount();
+      // tempoarily slice the token
+      socialAccount.access_token = decoded!.accessToken.slice(0, 255);
+      socialAccount.provider = decoded!.provider;
+      socialAccount.fk_user_id = newUser.id;
+      socialAccount.social_id = decoded!.profile.uid.toString();
+      await manager.save(socialAccount);
 
-    // create social account
-    const socialAccount = new SocialAccount();
-    // tempoarily slice the token
-    socialAccount.access_token = decoded.accessToken.slice(0, 255);
-    socialAccount.provider = decoded.provider;
-    socialAccount.fk_user_id = user.id;
-    socialAccount.social_id = decoded.profile.uid.toString();
+      // create profile
+      const newProfile = new UserProfile();
+      newProfile.fk_user_id = newUser.id;
+      newProfile.display_name = display_name;
+      newProfile.short_bio = short_bio;
+      await manager.save(newProfile);
 
-    const socialAccountRepo = getRepository(SocialAccount);
-    await socialAccountRepo.save(socialAccount);
+      // create velog config and meta
+      const velogConfig = new VelogConfig();
+      velogConfig.fk_user_id = newUser.id;
+      await manager.save(velogConfig);
 
-    // create profile
-    const profile = new UserProfile();
-    profile.fk_user_id = user.id;
-    profile.display_name = display_name;
-    profile.short_bio = short_bio;
+      const userMeta = new UserMeta();
+      userMeta.fk_user_id = newUser.id;
+      await manager.save(userMeta);
 
-    await userProfileRepo.save(profile);
+      return { user: newUser, profile: newProfile };
+    });
 
-    // create velog config and meta
-    const velogConfig = new VelogConfig();
-    velogConfig.fk_user_id = user.id;
-
-    const userMeta = new UserMeta();
-    userMeta.fk_user_id = user.id;
-
-    await Promise.all([velogConfigRepo.save(velogConfig), userMetaRepo.save(userMeta)]);
-
-    if (decoded?.profile.thumbnail) {
-      try {
-        const imageUrl = await syncProfileImageWithB2(decoded.profile.thumbnail, user);
-        profile.thumbnail = imageUrl;
-        await userProfileRepo.save(profile);
-      } catch (e) {
-        console.log(e);
-      }
+    // The user is fully registered at this point.
+    // Syncing the profile image depends on external services, so it must never
+    // fail or block the registration: wait briefly, then let it finish in background.
+    const thumbnail = decoded.profile.thumbnail;
+    if (thumbnail) {
+      const syncThumbnail = syncProfileImageWithB2(thumbnail, user)
+        .then(async imageUrl => {
+          profile.thumbnail = imageUrl;
+          await getRepository(UserProfile).update({ id: profile.id }, { thumbnail: imageUrl });
+        })
+        .catch(e => {
+          console.log(e);
+        });
+      await Promise.race([
+        syncThumbnail,
+        new Promise<void>(resolve => setTimeout(resolve, THUMBNAIL_SYNC_WAIT)),
+      ]);
     }
 
     const tokens = await user.generateUserToken();
@@ -299,7 +309,20 @@ export const socialRegister: Middleware = async ctx => {
     // set token
     // return data
   } catch (e) {
+    // unique violation: the same username/email was registered concurrently
+    if ((e as any)?.code === '23505') {
+      ctx.status = 409;
+      ctx.body = {
+        name: 'ALREADY_EXISTS',
+        payload: String((e as any).detail ?? '').includes('(email)') ? 'email' : 'username',
+      };
+      return;
+    }
     console.log(e);
+    ctx.status = 500;
+    ctx.body = {
+      name: 'INTERNAL_SERVER_ERROR',
+    };
   }
 };
 
