@@ -2,7 +2,7 @@ import { Context } from 'koa';
 import Router from '@koa/router';
 import Joi from 'joi';
 import social from './social';
-import { getRepository } from 'typeorm';
+import { getManager, getRepository } from 'typeorm';
 import { validateBody } from '../../../../lib/utils';
 import User from '../../../../entity/User';
 import EmailAuth from '../../../../entity/EmailAuth';
@@ -244,38 +244,54 @@ auth.post('/register/local', async ctx => {
     return;
   }
 
-  // disable code
-  const emailAuthRepo = getRepository(EmailAuth);
-  const emailAuth = await emailAuthRepo.findOne(codeId);
-  if (emailAuth) {
-    emailAuth.logged = true;
-    await emailAuthRepo.save(emailAuth);
+  // disable code and create user with its related rows atomically, so that a failure
+  // in the middle does not leave a half-created user occupying the username
+  let user: User;
+  let profile: UserProfile;
+  try {
+    const created = await getManager().transaction(async manager => {
+      const emailAuth = await manager.findOne(EmailAuth, codeId);
+      if (emailAuth) {
+        emailAuth.logged = true;
+        await manager.save(emailAuth);
+      }
+
+      const newUser = new User();
+      newUser.email = email;
+      newUser.is_certified = true;
+      newUser.username = username;
+      await manager.save(newUser);
+
+      const newProfile = new UserProfile();
+      newProfile.fk_user_id = newUser.id;
+      newProfile.display_name = display_name.trim() ?? username;
+      newProfile.short_bio = short_bio;
+      await manager.save(newProfile);
+
+      const velogConfig = new VelogConfig();
+      velogConfig.fk_user_id = newUser.id;
+      await manager.save(velogConfig);
+
+      const userMeta = new UserMeta();
+      userMeta.fk_user_id = newUser.id;
+      await manager.save(userMeta);
+
+      return { user: newUser, profile: newProfile };
+    });
+    user = created.user;
+    profile = created.profile;
+  } catch (e) {
+    // unique violation: the same username/email was registered concurrently
+    if ((e as any)?.code === '23505') {
+      ctx.status = 409;
+      ctx.body = {
+        name: 'ALREADY_EXISTS',
+        payload: String((e as any).detail ?? '').includes('(email)') ? 'email' : 'username',
+      };
+      return;
+    }
+    throw e;
   }
-
-  // create user
-  const userRepo = getRepository(User);
-  const user = new User();
-  user.email = email;
-  user.is_certified = true;
-  user.username = username;
-  await userRepo.save(user);
-
-  const profile = new UserProfile();
-  profile.fk_user_id = user.id;
-  profile.display_name = display_name.trim() ?? username;
-  profile.short_bio = short_bio;
-  await getRepository(UserProfile).save(profile);
-
-  const velogConfigRepo = getRepository(VelogConfig);
-  const userMetaRepo = getRepository(UserMeta);
-
-  const velogConfig = new VelogConfig();
-  velogConfig.fk_user_id = user.id;
-
-  const userMeta = new UserMeta();
-  userMeta.fk_user_id = user.id;
-
-  await Promise.all([velogConfigRepo.save(velogConfig), userMetaRepo.save(userMeta)]);
 
   const tokens = await user.generateUserToken();
   setTokenCookie(ctx as any, tokens);
